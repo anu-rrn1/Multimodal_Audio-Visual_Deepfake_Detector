@@ -130,7 +130,7 @@ Further details are given in `RUN_GUIDE.md`.
 FakeAVCeleb does not provide an official train/test split. The identity-grouped split used here is
 fixed by `--seed 42` and recorded in `results_ft/test_split.json`.
 
-## References
+## Main/Primary References
 
 - Oorloff, T., Koppisetti, S., Bonettini, N., Solanki, D., Colman, B., Yacoob, Y., Shahriyari, A.,
   Bharaj, G. *AVFF: Audio-Visual Feature Fusion for Video Deepfake Detection.* CVPR 2024.

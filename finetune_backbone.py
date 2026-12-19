@@ -1,34 +1,33 @@
 #!/usr/bin/env python
 # coding: utf-8
 """
-Fix 2: fine-tune ResNet-18 on face frames (CPU-only)
-=====================================================
-The frozen ImageNet ResNet-18 has never seen deepfakes, so real videos and
-face-swapped videos with REAL audio (FVRA) look alike to it.  This script
-fine-tunes ResNet-18 to separate REAL-video frames (RealVideo-RealAudio and
-RealVideo-FakeAudio, whose video track is genuine) from FAKE-video frames
-(FakeVideo-RealAudio and FakeVideo-FakeAudio).  The result is then used by
-avff_v3_full.py to re-extract the video features (--backbone_ckpt).
+Fine-tuning of the ResNet-18 visual backbone on face frames.
 
-Leakage-safe protocol (one identity-grouped split; same split as avff_v3_full.py)
-  * Same identity-grouped dev/test split and 5 folds (same seed).
-  * The backbone trains ONLY on identities of fold --fold's TRAIN split.
-  * Epoch selection uses that fold's VALIDATION split.  Test is never touched.
-  * The checkpoint stores every identity it was trained on; avff_v3_full.py
-    refuses to run any fold whose validation/test identities overlap them.
-On a CPU this is affordable for one split only, so AVFF is then run with
---folds <fold> instead of 5-fold cross-validation.
+An ImageNet-pretrained ResNet-18 is fine-tuned to distinguish frames of genuine
+video (RealVideo-RealAudio and RealVideo-FakeAudio) from frames of manipulated
+video (FakeVideo-RealAudio and FakeVideo-FakeAudio). The resulting checkpoint is
+used by audio_visual_detector.py for feature extraction (--backbone_ckpt).
 
-Steps (all resumable):
-  1. Frame bank: decodes the selected frames once into uint8 memmaps (frame_bank/).
-  2. Baseline: linear probe on the frozen ImageNet features (what AVFF used so far).
-  3. Fine-tune layer3 + layer4 + a 2-class head; keep the epoch with the best
-     validation video-level AUC.
-  4. Go/no-go: fine-tuned vs ImageNet baseline on validation, before you spend
-     ~5 h re-extracting features.
+Protocol
+    The identity-grouped split is identical to that of audio_visual_detector.py. The
+    backbone is trained on the training identities of one fold, and the epoch is
+    selected on the validation split of that fold. Test videos are not used. The
+    training identities are stored in the checkpoint, so that audio_visual_detector.py
+    can reject folds whose validation or test identities overlap with them.
 
-Usage:
-  python finetune_backbone.py                 # ~2.5-4.5 h on a 2-core i3 laptop (prints its ETA)
+Procedure
+    1. Decode the selected frames into a memory-mapped frame bank.
+    2. Evaluate a linear probe on frozen ImageNet features as a baseline.
+    3. Fine-tune layer3, layer4 and a two-class head, and retain the epoch with
+       the highest video-level validation AUC.
+    4. Compare the fine-tuned backbone with the baseline on the validation split.
+
+The frame bank, baseline and training state are saved, so an interrupted run can
+be resumed. The feature cache given by --ref_cache must exist, because it defines
+the set of decodable videos and therefore the split.
+
+Usage
+    python finetune_backbone.py
 """
 
 import os
@@ -45,26 +44,29 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-import avff_v3_full as A
+import audio_visual_detector as A
 import eval_utils as E
 
 warnings.filterwarnings("ignore")
 HERE = os.path.dirname(os.path.abspath(__file__))
-REAL_VIDEO = (0, 1)                 # RVRA, RVFA: genuine video track
+REAL_VIDEO = (0, 1)                 # categories with a genuine video track (RVRA, RVFA)
 
 
 # =============================================================================
-# SAMPLES + SPLIT  (identical to avff_v3_full.py)
+# SAMPLE SELECTION
 # =============================================================================
 
 def usable_samples(args):
-    """Same filtering order as avff_v3_full.py: discover -> (debug subset) -> keep
-    videos the reference cache could decode.  Guarantees the same split."""
+    """Return the videos that are decodable according to the reference cache.
+
+    The filtering order matches audio_visual_detector.py, which ensures an identical
+    split.
+    """
     samples = A.discover_dataset(args.dataset_path)
     if args.max_samples and args.max_samples < len(samples):
         rng = np.random.default_rng(args.seed)
         samples = [samples[i] for i in sorted(rng.choice(len(samples), args.max_samples, False))]
-        print(f"[Debug] random subset of {len(samples)} videos (NOT for reported results)")
+        print(f"[Debug] random subset of {len(samples)} videos (not for reported results)")
     ok = {}
     for sf in A.shard_files(args.ref_cache):
         d = torch.load(sf, map_location="cpu")
@@ -73,14 +75,14 @@ def usable_samples(args):
         del d
     if not ok:
         sys.exit(f"[Error] reference cache {args.ref_cache} is empty; it is needed to reproduce "
-                 f"the exact split of avff_v3_full.py")
+                 f"the exact split of audio_visual_detector.py")
     keep = [s for s in samples if ok.get(s["path"], False)]
     print(f"Usable videos (decodable in {os.path.basename(args.ref_cache)}): {len(keep)}")
     return keep
 
 
 def spread_over_identities(idx, groups, n, rng):
-    """Pick n indices round-robin over identities (diverse people, not 1 person x many)."""
+    """Select up to n indices in round-robin order over identities."""
     by_g = {}
     for i in rng.permutation(idx):
         by_g.setdefault(groups[i], []).append(i)
@@ -100,16 +102,19 @@ def spread_over_identities(idx, groups, n, rng):
 
 
 # =============================================================================
-# FRAME BANK  (uint8 memmap, resumable)
+# FRAME BANK
 # =============================================================================
 
 def pick_frames(n_have, n_want):
+    """Return `n_want` uniformly spaced indices in the range [0, n_have)."""
     return np.linspace(0, n_have - 1, n_want).round().astype(int)
 
 
 class FrameBank:
+    """Memory-mapped uint8 store of decoded frames with per-frame metadata."""
+
     def __init__(self, folder, name, plan, size):
-        """plan: list of (sample, n_frames_to_keep)."""
+        """Open or create a bank; `plan` is a list of (sample, number of frames)."""
         self.dir = folder
         self.size = size
         self.plan = plan
@@ -131,6 +136,7 @@ class FrameBank:
         self.y = (~np.isin(self.cat, REAL_VIDEO)).astype(int)     # 1 = fake video
 
     def fill(self, args, title):
+        """Decode all videos of the plan that are not yet stored."""
         todo = [i for i in range(len(self.plan)) if not self.done[i]]
         if not todo:
             print(f"  [Bank] {title}: {self.n} frames ready")
@@ -139,6 +145,7 @@ class FrameBank:
         t0 = time.time()
 
         def job(i):
+            """Decode video i and keep the planned number of frames."""
             s, k = self.plan[i]
             fr = A.read_frames(s["path"], args.n_frames, args.img_size, args.face_crop)
             return i, (None if fr is None else fr[pick_frames(len(fr), k)])
@@ -160,6 +167,7 @@ class FrameBank:
         print()
 
     def valid_frames(self):
+        """Return the indices of frames from successfully decoded videos."""
         return np.where(self.ok[self.vid])[0]
 
 
@@ -172,13 +180,18 @@ STD = torch.tensor(A.IMAGENET_STD).view(1, 3, 1, 1)
 
 
 def to_tensor(u8):
+    """Convert uint8 frames (B, H, W, 3) to float tensors (B, 3, H, W) in [0, 1]."""
     x = torch.from_numpy(np.ascontiguousarray(u8)).permute(0, 3, 1, 2).float().div_(255)
     return x
 
 
 def augment(x, rng):
-    """x: (B,3,H,W) in [0,1].  Flip, random-resized-crop (scale 0.8-1), light
-    brightness/contrast jitter.  No blur / JPEG: they would erase artefacts."""
+    """Augment frames (B, 3, H, W) with values in [0, 1].
+
+    Applies random horizontal flipping, random resized cropping (area scale
+    0.8-1.0), and brightness and contrast jitter. Blur and JPEG compression are
+    omitted because they may suppress manipulation artefacts.
+    """
     B, _, H, W = x.shape
     out = torch.empty_like(x)
     for i in range(B):
@@ -200,23 +213,28 @@ def augment(x, rng):
 
 
 class FTNet(nn.Module):
-    """ResNet-18 with conv1..layer2 frozen, layer3/layer4 trainable, 2-class head
-    on the layer4 average pool (the same head avff_v3_full.py uses at extraction)."""
+    """ResNet-18 with trainable layer3 and layer4 and a two-class head.
+
+    Earlier layers are frozen. The head operates on the layer4 average pooling
+    and is reused by audio_visual_detector.py during feature extraction.
+    """
 
     def __init__(self, weights_path):
         super().__init__()
-        self.net = A.ResNet18Features(weights_path).net     # strict ImageNet loading
+        self.net = A.ResNet18Features(weights_path).net     # ImageNet weights
         for name, p in self.net.named_parameters():
             p.requires_grad_(name.startswith(("layer3.", "layer4.")))
         self.head = nn.Linear(512, 2)
         self.drop = nn.Dropout(0.2)
 
     def train(self, mode=True):
+        """Set the training mode while keeping batch normalisation statistics fixed."""
         super().train(mode)
-        self.net.eval()                  # BatchNorm keeps ImageNet statistics (small batches)
+        self.net.eval()
         return self
 
     def forward(self, x):
+        """Return the class logits and the (layer4, layer3) feature maps."""
         n = self.net
         x = ((x - MEAN) / STD).contiguous(memory_format=torch.channels_last)
         with torch.no_grad():
@@ -228,7 +246,7 @@ class FTNet(nn.Module):
 
 @torch.no_grad()
 def frame_margins(model, bank, idx, bs=64):
-    """Fake-vs-real logit margin per frame."""
+    """Return the logit margin between fake and real for each frame."""
     model.eval()
     out = np.zeros(len(idx), np.float32)
     for i in range(0, len(idx), bs):
@@ -238,7 +256,12 @@ def frame_margins(model, bank, idx, bs=64):
 
 
 def video_report(bank, idx, score):
-    """Video-level AUCs (mean frame score per video)."""
+    """Compute frame-level and video-level AUC.
+
+    The score of a video is the mean of its frame scores. The AUC between RVRA
+    and FVRA is reported separately, because only the video track is manipulated
+    in FVRA.
+    """
     from sklearn.metrics import roc_auc_score
     vids = bank.vid[idx]
     uv = np.unique(vids)
@@ -247,6 +270,7 @@ def video_report(bank, idx, score):
     yv = (~np.isin(cat, REAL_VIDEO)).astype(int)
 
     def auc(mask):
+        """Return the AUC over the videos selected by `mask`."""
         m = np.asarray(mask)
         return float(roc_auc_score(yv[m], vs[m])) if len(np.unique(yv[m])) == 2 else float("nan")
 
@@ -257,16 +281,22 @@ def video_report(bank, idx, score):
 
 
 def fmt(r):
+    """Format the output of `video_report` as text."""
     return (f"video AUC={r['video_auc']:.4f} | RVRA vs FVRA AUC={r['RVRA_vs_FVRA_auc']:.4f} | "
             f"frame AUC={r['frame_auc']:.4f} ({r['n_videos']} videos, "
             f"{r['n_real_video']} real-video)")
 
 
 # =============================================================================
-# BASELINE: linear probe on the frozen ImageNet features AVFF used so far
+# BASELINE
 # =============================================================================
 
 def imagenet_probe(args, tr_bank, va_bank, rng, log):
+    """Evaluate a linear probe on frozen ImageNet features.
+
+    A logistic regression classifier is trained on a sample of genuine and
+    manipulated training frames and evaluated on the validation frames.
+    """
     from sklearn.linear_model import LogisticRegression
     from sklearn.preprocessing import StandardScaler
     ext = A.ResNet18Features(args.weights_path)
@@ -277,6 +307,7 @@ def imagenet_probe(args, tr_bank, va_bank, rng, log):
     vai = va_bank.valid_frames()
 
     def feats(bank, idx):
+        """Extract ResNet-18 features for the frames `idx`."""
         out = []
         for i in range(0, len(idx), 128):
             x = to_tensor(bank.img[idx[i:i + 128]])
@@ -299,34 +330,35 @@ def imagenet_probe(args, tr_bank, va_bank, rng, log):
 # =============================================================================
 
 def main():
-    ap = argparse.ArgumentParser(description="Fix 2: fine-tune ResNet-18 on face frames (CPU)")
+    """Build the frame bank, evaluate the baseline and fine-tune the backbone."""
+    ap = argparse.ArgumentParser(description="Fine-tuning of ResNet-18 on face frames")
     ap.add_argument("--dataset_path", default=A.DEFAULT_DATASET_PATH)
     ap.add_argument("--weights_path", default=A.DEFAULT_WEIGHTS_PATH)
     ap.add_argument("--ref_cache", default=os.path.join(HERE, "features_v3"),
-                    help="existing feature cache; only used to reproduce the exact split")
+                    help="existing feature cache, used to reproduce the data split")
     ap.add_argument("--bank_dir", default=os.path.join(HERE, "frame_bank"))
     ap.add_argument("--out_dir", default=os.path.join(HERE, "backbone_ft"))
-    ap.add_argument("--max_samples", type=int, default=0, help="debug subset (as in avff_v3_full)")
-    ap.add_argument("--fold", type=int, default=1, help="fold whose TRAIN split is used (1-based)")
+    ap.add_argument("--max_samples", type=int, default=0, help="random subset size for debugging (0 = all videos)")
+    ap.add_argument("--fold", type=int, default=1, help="fold used for training and validation (1-based)")
     ap.add_argument("--n_folds", type=int, default=5)
     ap.add_argument("--test_frac", type=float, default=0.2)
     ap.add_argument("--seed", type=int, default=42)
-    # frames (must match extraction)
+    # frame sampling (must match the feature extraction settings)
     ap.add_argument("--n_frames", type=int, default=16)
     ap.add_argument("--img_size", type=int, default=224)
     ap.add_argument("--face_crop", default="auto", choices=["auto", "on", "off"])
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--threads", type=int, default=max(1, (os.cpu_count() or 4)))
-    # bank composition
-    ap.add_argument("--fake_frames", type=int, default=8, help="frames per fake-video train video")
+    # frame bank composition
+    ap.add_argument("--fake_frames", type=int, default=8, help="frames per manipulated training video")
     ap.add_argument("--val_real_frames", type=int, default=4)
     ap.add_argument("--val_fake_videos", type=int, default=640)
     ap.add_argument("--val_fake_frames", type=int, default=2)
     # training
     ap.add_argument("--epochs", type=int, default=6)
     ap.add_argument("--steps", type=int, default=250, help="steps per epoch")
-    ap.add_argument("--batch_size", type=int, default=32, help="half real-video, half fake-video")
-    ap.add_argument("--lr", type=float, default=1e-4, help="layer3/layer4")
+    ap.add_argument("--batch_size", type=int, default=32, help="balanced between genuine and manipulated frames")
+    ap.add_argument("--lr", type=float, default=1e-4, help="learning rate of layer3 and layer4")
     ap.add_argument("--lr_head", type=float, default=1e-3)
     ap.add_argument("--weight_decay", type=float, default=1e-2)
     ap.add_argument("--label_smoothing", type=float, default=0.1)
@@ -343,16 +375,17 @@ def main():
                  encoding="utf-8")
 
     def log(msg=""):
+        """Print a message and append it to the log file."""
         print(msg)
         log_f.write(msg + "\n")
         log_f.flush()
 
     log("=" * 78)
-    log(f"Fix 2 backbone fine-tuning | {time.strftime('%Y-%m-%d %H:%M:%S')} | "
+    log(f"Backbone fine-tuning | {time.strftime('%Y-%m-%d %H:%M:%S')} | "
         f"CPU threads={args.threads}")
     log("Args: " + json.dumps(vars(args)))
 
-    # ---------------- split (identical to avff_v3_full.py) --------------------
+    # ---------------- data split ----------------------------------------------
     samples = usable_samples(args)
     y4 = np.array([s["label"] for s in samples])
     groups = np.array([s["group"] for s in samples])
@@ -363,7 +396,7 @@ def main():
     tr, va = folds[args.fold - 1]
     assert not (set(groups[tr]) & (set(groups[va]) | set(groups[test_idx])))
     log(f"Fold {args.fold}: train={len(tr)} videos ({len(set(groups[tr]))} identities) | "
-        f"val={len(va)} | test={len(test_idx)} (never used here)")
+        f"val={len(va)} | test={len(test_idx)} (not used)")
 
     # ---------------- frame bank ----------------------------------------------
     srng = np.random.default_rng(args.seed + 1000 * args.fold)
@@ -480,7 +513,7 @@ def main():
                     "epoch": ep + 1, "best": best}, last_path + ".tmp")
         os.replace(last_path + ".tmp", last_path)
 
-    # ---------------- go / no-go ------------------------------------------------
+    # ---------------- comparison with the baseline ----------------------------
     log("=" * 78)
     if "best" not in state:
         sys.exit("[Error] no checkpoint was saved")
@@ -492,10 +525,9 @@ def main():
             f"{b['video_auc']:.4f} | RVRA vs FVRA AUC {f['RVRA_vs_FVRA_auc']:.4f} vs "
             f"{b['RVRA_vs_FVRA_auc']:.4f}")
         if f["video_auc"] >= b["video_auc"] + 0.02:
-            log("GO: fine-tuning clearly helps. Next: re-extract features with --backbone_ckpt.")
+            log("Fine-tuning improves validation video AUC by at least 0.02.")
         else:
-            log("NO-GO: fine-tuning gave < +0.02 video AUC on validation. Re-extracting features "
-                "(~5 h) is unlikely to pay off; send this log before continuing.")
+            log("Fine-tuning does not improve validation video AUC by at least 0.02.")
     log_f.close()
 
 

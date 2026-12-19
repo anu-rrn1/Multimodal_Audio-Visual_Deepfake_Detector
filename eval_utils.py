@@ -1,14 +1,17 @@
 """
-eval_utils.py  --  torch-free helpers for leakage-safe splitting, threshold
-selection and metric reporting.  Used by avff_v3_full.py.
+Data splitting, threshold selection and evaluation metrics.
+
+The functions in this module depend only on NumPy and scikit-learn and are
+shared by audio_visual_detector.py and finetune_backbone.py.
 
 Conventions
------------
-* Binary labels: 0 = REAL (RealVideo-RealAudio), 1 = FAKE (any manipulation).
-* A probability p is the model's P(fake).  Prediction = FAKE if p >= threshold.
-* "Macro" metrics average the REAL and FAKE class equally.  With a 1:42
-  imbalance, accuracy / weighted / fake-class metrics are trivially high, so
-  macro metrics are the honest headline numbers.
+    Binary labels are 0 for real (RealVideo-RealAudio) and 1 for fake (any
+    manipulation). A video is classified as fake if its predicted probability
+    P(fake) is greater than or equal to the threshold.
+
+    Macro metrics average the real and fake classes equally. They are the
+    primary metrics, because accuracy and fake-class metrics are dominated by
+    the majority class at a ratio of approximately 1:42.
 """
 import re
 import numpy as np
@@ -26,12 +29,16 @@ _ID_RE = re.compile(r"^id\d+$", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
-# Identity-grouped splits (prevents the same person appearing in train & test)
+# Identity-grouped splits
 # ---------------------------------------------------------------------------
 
 def parse_identity(path):
-    """FakeAVCeleb layout: <root>/<Category>/<Ethnicity>/<gender>/<idXXXXX>/<file>.mp4
-    Returns the idXXXXX folder name; falls back to the parent directory name."""
+    """Return the identity of a video from its path.
+
+    The expected layout is
+    <root>/<category>/<ethnicity>/<gender>/<idXXXXX>/<file>.mp4. The name of the
+    parent directory is returned if no identity folder is found.
+    """
     parts = re.split(r"[\\/]+", path)
     ids = [p for p in parts[:-1] if _ID_RE.match(p)]
     if ids:
@@ -40,9 +47,12 @@ def parse_identity(path):
 
 
 def make_grouped_splits(labels4, groups, test_frac=0.2, n_folds=5, seed=42):
-    """Returns (dev_idx, test_idx, folds) where folds = [(train_idx, val_idx), ...]
-    indexing into the ORIGINAL arrays.  Splitting is by identity and stratified
-    on the 4-way category so every split contains all manipulation types."""
+    """Create a held-out test set and cross-validation folds grouped by identity.
+
+    Splits are stratified by the four-way category. Returns
+    (dev_idx, test_idx, folds), where folds is a list of (train_idx, val_idx)
+    pairs. All indices refer to the input arrays.
+    """
     labels4 = np.asarray(labels4)
     groups = np.asarray(groups)
     idx = np.arange(len(labels4))
@@ -56,7 +66,7 @@ def make_grouped_splits(labels4, groups, test_frac=0.2, n_folds=5, seed=42):
     for tr, va in inner.split(dev_idx, labels4[dev_idx], groups[dev_idx]):
         folds.append((dev_idx[tr], dev_idx[va]))
 
-    # Sanity: no identity overlap between test and dev, nor between train/val
+    # verify that identities do not overlap between splits
     assert not (set(groups[dev_idx]) & set(groups[test_idx])), "identity leak dev/test"
     for tr, va in folds:
         assert not (set(groups[tr]) & set(groups[va])), "identity leak train/val"
@@ -68,21 +78,24 @@ def make_grouped_splits(labels4, groups, test_frac=0.2, n_folds=5, seed=42):
 # ---------------------------------------------------------------------------
 
 def _counts(y, pred, w=None):
+    """Return the (optionally weighted) counts TP, TN, FP and FN; fake is positive."""
     y = np.asarray(y).astype(int)
     pred = np.asarray(pred).astype(int)
     w = np.ones(len(y)) if w is None else np.asarray(w, dtype=float)
-    tp = w[(y == 1) & (pred == 1)].sum()   # fake caught
-    tn = w[(y == 0) & (pred == 0)].sum()   # real kept
-    fp = w[(y == 0) & (pred == 1)].sum()   # real called fake
-    fn = w[(y == 1) & (pred == 0)].sum()   # fake called real
+    tp = w[(y == 1) & (pred == 1)].sum()   # fake classified as fake
+    tn = w[(y == 0) & (pred == 0)].sum()   # real classified as real
+    fp = w[(y == 0) & (pred == 1)].sum()   # real classified as fake
+    fn = w[(y == 1) & (pred == 0)].sum()   # fake classified as real
     return tp, tn, fp, fn
 
 
 def _safe(a, b):
+    """Return a / b, or 0 if the denominator is not positive."""
     return float(a / b) if b > 0 else 0.0
 
 
 def metrics_from_preds(y, pred, w=None):
+    """Compute accuracy, macro and per-class metrics from binary predictions."""
     tp, tn, fp, fn = _counts(y, pred, w)
     p_fake, r_fake = _safe(tp, tp + fp), _safe(tp, tp + fn)
     p_real, r_real = _safe(tn, tn + fn), _safe(tn, tn + fp)
@@ -101,10 +114,13 @@ def metrics_from_preds(y, pred, w=None):
 
 
 def full_report(y, p, threshold):
-    """Metrics on the natural (imbalanced) distribution AND the class-balanced
-    (prior-corrected) view, where each class carries equal total weight.  The
-    balanced view equals the expected metrics on a 50/50 test set and is
-    deterministic (no random subsampling)."""
+    """Evaluate the probabilities `p` at a fixed threshold.
+
+    Metrics are reported for the natural class distribution and for a
+    class-balanced view in which both classes have equal total weight. The
+    latter estimates the metrics on a balanced test set without subsampling.
+    AUC and average precision are also included.
+    """
     y = np.asarray(y).astype(int)
     p = np.asarray(p, dtype=float)
     pred = (p >= threshold).astype(int)
@@ -126,6 +142,7 @@ KEY4 = ("accuracy", "macro_precision", "macro_recall", "macro_f1")
 
 
 def format_report(rep, title=""):
+    """Format the output of `full_report` as text."""
     lines = []
     if title:
         lines.append(title)
@@ -145,10 +162,11 @@ def format_report(rep, title=""):
 
 
 # ---------------------------------------------------------------------------
-# Threshold selection  (VALIDATION DATA ONLY)
+# Threshold selection
 # ---------------------------------------------------------------------------
 
 def candidate_thresholds(p, n=2000):
+    """Return candidate thresholds: quantiles of `p`, their midpoints, and 0.5."""
     p = np.asarray(p, dtype=float)
     q = np.unique(np.quantile(p, np.linspace(0, 1, n)))
     mids = (q[:-1] + q[1:]) / 2 if len(q) > 1 else q
@@ -156,16 +174,16 @@ def candidate_thresholds(p, n=2000):
 
 
 def select_threshold(y, p, target=0.80, objective="macro_f1", view="natural"):
-    """Pick the decision threshold on VALIDATION predictions.
+    """Select the decision threshold from validation predictions.
 
-    1. Feasible set = thresholds where accuracy, macro precision, macro recall
-       and macro F1 are ALL >= target.
-    2. If the feasible set is non-empty, choose within it by `objective`:
-         'macro_f1'   -> highest macro F1   (matches the paper sentence)
-         'min_metric' -> largest worst-case metric (most safety margin)
-    3. If it is empty, fall back to the threshold maximising the worst of the
-       four metrics and flag feasible=False (the target is NOT met on val).
-    Returns (threshold, info_dict).
+    A threshold is feasible if accuracy, macro precision, macro recall and
+    macro F1 are all at least `target`. Among the feasible thresholds, the one
+    that maximises `objective` is selected: 'macro_f1' uses macro F1 and
+    'min_metric' uses the smallest of the four metrics. If no threshold is
+    feasible, the one that maximises the smallest metric is returned and
+    `feasible` is set to False.
+
+    Returns the threshold and a dictionary describing the selection.
     """
     y = np.asarray(y).astype(int)
     p = np.asarray(p, dtype=float)

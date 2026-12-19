@@ -1,70 +1,50 @@
 #!/usr/bin/env python
 # coding: utf-8
 """
-Multimodal Deepfake Detection on the FULL FakeAVCeleb v1.2 (CPU-only)  --  v3
-=============================================================================
-Two-stage AVFF-style pipeline (Oorloff et al., CVPR 2024), adapted for a
-CPU-only laptop and the severe 1:42 real/fake imbalance.
+Audio-visual deepfake detection on FakeAVCeleb v1.2.
 
-What changed vs. v2 (and why)
------------------------------
-DATA / EVALUATION (leakage fixes - required for a publishable protocol)
-  * ALL videos are used (no 1000-sample subsampling).
-  * Identity-grouped splits (StratifiedGroupKFold): one person never appears in
-    both train and test, or both train and validation.
-  * Stage-1 self-supervised pre-training uses ONLY the real videos of the
-    current fold's TRAIN split (v2 used every real video, incl. test ones).
-  * Threshold chosen on VALIDATION data only, then frozen and applied once to
-    the held-out test set.  No model/fold is ever selected using test scores
-    (v2 picked the "best fold" by test F1).
+This module implements feature extraction, the two-stage detection model, and
+the training and evaluation procedure. The two-stage training scheme builds on
+AVFF (Oorloff et al., CVPR 2024). The implementation is designed for CPU
+execution and for the class imbalance of the dataset (approximately 1:42 real
+to fake).
 
-VIDEO FEATURES (ResNet-18 only, as requested)
-  * Proper ImageNet ResNet-18 (strict weight loading - no silent random init),
-    RGB input + ImageNet normalisation (v2 fed un-normalised BGR frames).
-  * 224x224 frames (optional face crop), 16 frames per video.
-  * Per frame: layer4 global-avg + global-max pool + layer3 avg pool
-    (1280-d).  Max-pooling keeps localised blending artefacts that average
-    pooling washes out.  Raw features are cached (v2 cached the output of a
-    RANDOM 512->256 projection, which destroyed most video signal: AUC ~0.5).
-  * Temporal-difference tokens (f_t - f_{t-1}) expose frame-to-frame flicker.
+Data and evaluation
+    All videos are used. Splits are grouped by identity, so that no person
+    appears in more than one of the training, validation and test sets. The
+    decision threshold is selected on validation data and applied unchanged to
+    the test set.
 
-AUDIO FEATURES (same MFCC family as v2, richer)
-  * 40 MFCC: per-slice mean + std + |delta| mean, + log-RMS energy (121-d),
-    one slice per sampled video frame so audio/video tokens are aligned.
+Video features
+    Sixteen uniformly sampled, face-cropped RGB frames (224x224) per video are
+    encoded by ResNet-18. Each frame is represented by layer4 average pooling,
+    layer4 max pooling and layer3 average pooling (1280-d). Max pooling
+    preserves localised blending artefacts. A fine-tuned backbone adds its
+    frame-level logit margin (1281-d).
 
-IMBALANCE HANDLING
-  * AVFF Stage 1: self-supervised complementary masking + A2V/V2A cross-modal
-    translation + audio-visual contrastive alignment, trained on REAL videos
-    only, so the representation of "normal" talking faces is learned without
-    any class bias.  Translation targets are the fixed normalised input
-    features (cannot collapse).
-  * Category-aware balanced sampling: 50% real, and the fake half split across
-    RVFA / FVRA / FVFA so the rare RealVideo-FakeAudio type is not ignored.
-  * Temporal-window augmentation: each 16-frame video yields 9 distinct
-    8-frame windows -> many more distinct real samples.  Test-time: average
-    over 3 windows.
-  * Multi-task heads: besides real/fake, auxiliary "video manipulated?" and
-    "audio manipulated?" heads (labels come for free from the 4 categories).
-  * Label smoothing, AdamW + warm-up/cosine LR, early stopping on validation.
+Audio features
+    Each audio track is divided into one slice per sampled frame. A slice is
+    described by the mean and standard deviation of 40 MFCCs, the mean absolute
+    delta, and the log-RMS energy (121-d).
 
-THRESHOLD
-  * Searched over the full range of validation probabilities (v2 only scanned
-    0.05-0.95 in 0.01 steps).  Chooses the threshold maximising macro F1 among
-    thresholds where accuracy, macro precision, macro recall and macro F1 are
-    all >= --target (default 0.80) on validation.  If no threshold satisfies
-    it, the best worst-case threshold is used and a warning is printed.
+Stage 1: self-supervised pre-training
+    Complementary masking, audio-to-video and video-to-audio translation, and
+    contrastive alignment are learned from the real videos of the training
+    split only. The translation targets are the normalised input features.
 
-Usage (Windows, from the folder that contains this file):
-  python avff_v3_full.py --mode extract      # one-time, ~4-7 h, resumable
-  python avff_v3_full.py --mode train        # ~30-60 min
-  python avff_v3_full.py --mode all          # both
+Stage 2: supervised classification
+    Cross-modal reconstruction error, cosine similarity and a synchronisation
+    score are fused with the encoded modalities. Auxiliary heads predict
+    whether the video and audio tracks are manipulated. Training uses
+    category-balanced sampling, temporal-window augmentation, label smoothing,
+    weight averaging and early stopping on the validation split.
 
-Fix 2 (fine-tuned backbone, single split; see RUN_GUIDE.md section 6):
-  python finetune_backbone.py
-  python avff_v3_full.py --mode extract --backbone_ckpt backbone_ft/resnet18_ft_fold1.pth \
-      --audio_from features_v3 --cache_dir features_ft
-  python avff_v3_full.py --mode train --folds 1 --backbone_ckpt backbone_ft/resnet18_ft_fold1.pth \
-      --cache_dir features_ft --out_dir results_ft
+Usage
+    python audio_visual_detector.py --mode extract    # feature extraction (resumable)
+    python audio_visual_detector.py --mode train      # training and evaluation
+    python audio_visual_detector.py --mode all        # both steps
+
+The procedure for the fine-tuned backbone is described in RUN_GUIDE.md.
 """
 
 import os
@@ -95,6 +75,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # =============================================================================
 
 def first_existing(cands):
+    """Return the first existing path in `cands`, or the first entry if none exists."""
     for p in cands:
         if p and os.path.exists(p):
             return p
@@ -106,8 +87,9 @@ DEFAULT_DATASET_PATH = first_existing([
     os.path.join(HERE, "FakeAVCeleb_v1.2"),
     os.path.join(HERE, "..", "FakeAVCeleb_v1.2"),
 ])
-# ImageNet ResNet-18 weights (torchvision file name).  NOTE: do NOT point this
-# at an older fine-tuned "best_model.pth" - it may have seen test identities.
+# ImageNet ResNet-18 weights (torchvision file name). Weights fine-tuned on
+# FakeAVCeleb must be supplied through --backbone_ckpt, which verifies that the
+# evaluation identities were not used for training.
 DEFAULT_WEIGHTS_PATH = first_existing([
     os.environ.get("RESNET18_WEIGHTS"),
     os.path.join(HERE, "resnet18-f37072fd.pth"),
@@ -116,6 +98,7 @@ DEFAULT_WEIGHTS_PATH = first_existing([
 
 
 def get_ffmpeg():
+    """Return the FFmpeg executable of imageio-ffmpeg, or the system command."""
     try:
         import imageio_ffmpeg
         return imageio_ffmpeg.get_ffmpeg_exe()
@@ -134,6 +117,11 @@ SR = 16000
 # =============================================================================
 
 def discover_dataset(root):
+    """List all videos of the four FakeAVCeleb categories under `root`.
+
+    Returns a path-sorted list of dictionaries with the keys `path`, `label`
+    (four-way category index), `category` and `group` (identity).
+    """
     samples = []
     print(f"Scanning dataset at: {root}")
     for cat, lab in E.CATEGORY_TO_LABEL.items():
@@ -152,7 +140,7 @@ def discover_dataset(root):
 
 
 # =============================================================================
-# FEATURE EXTRACTION  (runs once, resumable)
+# FEATURE EXTRACTION
 # =============================================================================
 
 import threading
@@ -160,7 +148,10 @@ _TLS = threading.local()
 
 
 def face_detector():
-    # one detector per thread (cv2 cascades are not guaranteed thread-safe)
+    """Return a Haar-cascade face detector local to the calling thread.
+
+    OpenCV cascades are not guaranteed to be thread-safe.
+    """
     if getattr(_TLS, "face", None) is None:
         _TLS.face = cv2.CascadeClassifier(os.path.join(cv2.data.haarcascades,
                                                        "haarcascade_frontalface_default.xml"))
@@ -168,6 +159,11 @@ def face_detector():
 
 
 def face_box(frame_rgb):
+    """Detect the largest face and return its enlarged bounding box.
+
+    The box is a square of 1.4 times the face size, clipped to the frame.
+    Returns (x0, y0, x1, y1), or None if no face is detected.
+    """
     gray = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2GRAY)
     faces = face_detector().detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5,
                                              minSize=(40, 40))
@@ -182,7 +178,12 @@ def face_box(frame_rgb):
 
 
 def read_frames(path, n_frames, size, face_crop):
-    """Uniformly samples n_frames RGB frames. Returns uint8 (n, size, size, 3) or None."""
+    """Sample frames uniformly from a video and resize them.
+
+    If face cropping applies, one box is detected per video and used for all
+    frames, with a centre crop as fallback. Returns a uint8 RGB array of shape
+    (n_frames, size, size, 3), or None if the video cannot be decoded.
+    """
     cap = cv2.VideoCapture(path)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     frames = []
@@ -195,7 +196,7 @@ def read_frames(path, n_frames, size, face_crop):
         i = 0
         last = int(want[-1])
         while i <= last:
-            if not cap.grab():                          # decode only, cheap
+            if not cap.grab():                          # advance without retrieving the frame
                 break
             if i in want_set:
                 ok, fr = cap.retrieve()
@@ -207,7 +208,7 @@ def read_frames(path, n_frames, size, face_crop):
     cap.release()
     if not frames:
         return None
-    while len(frames) < n_frames:                       # frame count over-reported
+    while len(frames) < n_frames:                       # pad if fewer frames were decoded
         frames.append(frames[-1])
 
     frames = [cv2.cvtColor(f, cv2.COLOR_BGR2RGB) for f in frames]
@@ -219,7 +220,7 @@ def read_frames(path, n_frames, size, face_crop):
             box = face_box(frames[len(frames) // 2]) or face_box(frames[0])
         except Exception:
             box = None
-        if box is None:                                 # no face found -> centre square
+        if box is None:                                 # no face detected: centre crop
             s = min(H, W)
             box = ((W - s) // 2, (H - s) // 2, (W - s) // 2 + s, (H - s) // 2 + s)
     out = []
@@ -232,6 +233,11 @@ def read_frames(path, n_frames, size, face_crop):
 
 
 def load_audio(path):
+    """Load the audio track of a video as a mono 16 kHz float waveform.
+
+    A WAV file with the same base name is used if present; otherwise the track
+    is decoded with FFmpeg.
+    """
     wav = os.path.splitext(path)[0] + ".wav"
     if os.path.exists(wav):
         import scipy.io.wavfile
@@ -261,8 +267,12 @@ _MFCC = None
 
 
 def audio_features(y, n_slices):
-    """Returns (n_slices, 121) float32 and ok-flag.  Slices are aligned with the
-    uniformly sampled video frames."""
+    """Compute MFCC and energy features for `n_slices` equal audio slices.
+
+    Each slice corresponds to one sampled video frame. Returns a float32 array
+    of shape (n_slices, 121) and a flag that is False if the audio is missing
+    or shorter than 0.2 s, in which case the features are zero.
+    """
     global _MFCC
     import torchaudio.transforms as T
     import torchaudio.functional as AF
@@ -301,7 +311,11 @@ def audio_features(y, n_slices):
 
 
 def load_one(sample, n_frames, size, face_crop, audio=None):
-    """audio: optional precomputed (features, ok) -> skips audio decoding."""
+    """Load the frames and audio features of one sample.
+
+    If `audio` is given as (features, flag), audio decoding is skipped. Returns
+    (frames, audio_features, audio_flag); frames is None if decoding fails.
+    """
     try:
         fr = read_frames(sample["path"], n_frames, size, face_crop)
     except Exception:
@@ -316,6 +330,7 @@ def load_one(sample, n_frames, size, face_crop, audio=None):
 
 
 def file_sha1(path):
+    """Return the first 16 hexadecimal digits of the SHA-1 digest of a file."""
     import hashlib
     h = hashlib.sha1()
     with open(path, "rb") as f:
@@ -325,7 +340,7 @@ def file_sha1(path):
 
 
 def load_backbone_ckpt(path):
-    """Fine-tuned backbone written by finetune_backbone.py."""
+    """Load and validate a checkpoint written by finetune_backbone.py."""
     ck = torch.load(path, map_location="cpu")
     if not (isinstance(ck, dict) and {"backbone", "head", "meta"} <= set(ck)):
         raise RuntimeError(f"{path} is not a checkpoint written by finetune_backbone.py")
@@ -333,8 +348,11 @@ def load_backbone_ckpt(path):
 
 
 def check_backbone_leakage(meta, groups, eval_sets, log):
-    """The fine-tuned backbone must never have seen a validation or test identity
-    of the folds being run.  eval_sets: list of (name, index array)."""
+    """Verify that no evaluation identity was used to train the backbone.
+
+    `eval_sets` is a list of (name, index array) pairs. The program terminates
+    with an error if any training identity of the backbone occurs in them.
+    """
     seen = set(meta["train_groups"])
     for name, idx in eval_sets:
         bad = seen & set(groups[idx])
@@ -348,9 +366,12 @@ def check_backbone_leakage(meta, groups, eval_sets, log):
 
 
 class ResNet18Features(nn.Module):
-    """Frozen ResNet-18 -> per-frame [l4 avg | l4 max | l3 avg] = 1280-d.
-    With a fine-tuned checkpoint (Fix 2), the frame-level fake logit margin is
-    appended -> 1281-d."""
+    """Frozen ResNet-18 frame encoder.
+
+    The output concatenates layer4 average pooling, layer4 max pooling and
+    layer3 average pooling (1280-d). With a fine-tuned checkpoint, the
+    frame-level logit margin between fake and real is appended (1281-d).
+    """
 
     def __init__(self, weights_path, backbone_ckpt=None):
         super().__init__()
@@ -363,7 +384,7 @@ class ResNet18Features(nn.Module):
             self.head = nn.Linear(512, 2)
             self.head.load_state_dict(ck["head"], strict=True)
             self.head.eval()
-            print(f"  [ResNet-18] loading FINE-TUNED backbone from {backbone_ckpt} "
+            print(f"  [ResNet-18] loading fine-tuned backbone from {backbone_ckpt} "
                   f"(fold {ck['meta']['fold']}, best epoch {ck['meta'].get('epoch')})")
             self.net = net.eval()
             for p in self.parameters():
@@ -378,7 +399,7 @@ class ResNet18Features(nn.Module):
         else:
             try:
                 from torchvision.models import ResNet18_Weights
-                print("  [ResNet-18] local weights not found -> downloading ImageNet weights")
+                print("  [ResNet-18] local weights not found; downloading ImageNet weights")
                 sd = ResNet18_Weights.IMAGENET1K_V1.get_state_dict(progress=True)
             except Exception as e:
                 raise RuntimeError(
@@ -396,6 +417,7 @@ class ResNet18Features(nn.Module):
 
     @torch.inference_mode()
     def forward(self, x):
+        """Encode normalised frames (B, 3, H, W) into feature vectors (B, D)."""
         n = self.net
         x = n.maxpool(n.relu(n.bn1(n.conv1(x))))
         x = n.layer2(n.layer1(x))
@@ -403,13 +425,14 @@ class ResNet18Features(nn.Module):
         l4 = n.layer4(l3)
         l4avg = l4.mean((2, 3))
         out = [l4avg, l4.amax((2, 3)), l3.mean((2, 3))]
-        if self.head is not None:                       # frame-level P(fake video) margin
+        if self.head is not None:                       # frame-level logit margin (fake - real)
             lg = self.head(l4avg)
             out.append((lg[:, 1] - lg[:, 0]).unsqueeze(1))
         return torch.cat(out, dim=1)
 
 
 def shard_files(cache_dir):
+    """Return the sorted feature shard files in `cache_dir`."""
     if not os.path.isdir(cache_dir):
         return []
     return sorted(os.path.join(cache_dir, f) for f in os.listdir(cache_dir)
@@ -417,6 +440,12 @@ def shard_files(cache_dir):
 
 
 def extract_features(samples, args):
+    """Extract and cache the audio and video features of all samples.
+
+    Features are written in shards of about 512 videos. Cached videos are
+    skipped, so an interrupted run can be resumed. The extraction settings are
+    stored with the cache and must match on later runs.
+    """
     os.makedirs(args.cache_dir, exist_ok=True)
     meta_path = os.path.join(args.cache_dir, "extract_config.json")
     video_dim = 1281 if args.backbone_ckpt else 1280
@@ -425,9 +454,9 @@ def extract_features(samples, args):
            "backbone": file_sha1(args.backbone_ckpt) if args.backbone_ckpt else "imagenet"}
     if os.path.exists(meta_path):
         old = json.load(open(meta_path))
-        old.setdefault("backbone", "imagenet")          # caches written before Fix 2
+        old.setdefault("backbone", "imagenet")          # default if the field is absent
         if any(old.get(k) != v for k, v in cfg.items()):
-            sys.exit(f"[Error] {args.cache_dir} was built with {old}; you asked for {cfg}. "
+            sys.exit(f"[Error] {args.cache_dir} was built with {old}, but the requested settings are {cfg}. "
                      f"Use a different --cache_dir.")
     json.dump(cfg, open(meta_path, "w"), indent=2)
 
@@ -440,7 +469,7 @@ def extract_features(samples, args):
         return
 
     audio_cache = {}
-    if args.audio_from:                                 # reuse audio features (identical MFCCs)
+    if args.audio_from:                                 # reuse cached audio features
         old_cfg = json.load(open(os.path.join(args.audio_from, "extract_config.json")))
         if old_cfg.get("n_frames") != args.n_frames:
             sys.exit(f"[Error] --audio_from {args.audio_from} has n_frames="
@@ -465,6 +494,7 @@ def extract_features(samples, args):
     buf = {"paths": [], "v": [], "a": [], "v_ok": [], "a_ok": []}
 
     def flush():
+        """Write the buffered features to a new shard."""
         nonlocal shard_id, buf
         if not buf["paths"]:
             return
@@ -472,7 +502,7 @@ def extract_features(samples, args):
         torch.save({"paths": buf["paths"], "v": torch.stack(buf["v"]),
                     "a": torch.stack(buf["a"]), "v_ok": torch.tensor(buf["v_ok"]),
                     "a_ok": torch.tensor(buf["a_ok"])}, out + ".tmp")
-        os.replace(out + ".tmp", out)                   # atomic: crash-safe
+        os.replace(out + ".tmp", out)                   # atomic replacement
         shard_id += 1
         buf = {"paths": [], "v": [], "a": [], "v_ok": [], "a_ok": []}
 
@@ -486,7 +516,7 @@ def extract_features(samples, args):
         for ci, c in enumerate(chunks):
             results = [f.result() for f in pending]
             if ci + 1 < len(chunks):
-                pending = submit(chunks[ci + 1])       # decode next chunk while CNN runs
+                pending = submit(chunks[ci + 1])       # decode the next chunk in parallel
             imgs, owners = [], []
             for j, (fr, _, _) in enumerate(results):
                 if fr is not None:
@@ -521,6 +551,12 @@ def extract_features(samples, args):
 
 
 def load_cache(samples, args):
+    """Load cached features in the order of `samples`.
+
+    Videos that are not cached or could not be decoded are excluded. Returns the
+    retained samples, the video features (N, F, D_v) and the audio features
+    (N, F, D_a), where F is the number of frames per video.
+    """
     by_path = {}
     for sf in shard_files(args.cache_dir):
         d = torch.load(sf, map_location="cpu")
@@ -544,14 +580,16 @@ def load_cache(samples, args):
           f"undecodable video (excluded)={n_bad} | no audio (zeros)={n_noaudio}")
     if n_missing:
         print("  [Warning] Some videos are not cached; run --mode extract to finish.")
-    return keep, torch.stack(V), torch.stack(A)       # V fp16 (N,F,1280), A fp32 (N,F,121)
+    return keep, torch.stack(V), torch.stack(A)
 
 
 # =============================================================================
-# MODEL  (AVFF-style)
+# MODEL
 # =============================================================================
 
 class TemporalEncoder(nn.Module):
+    """Transformer encoder with a linear input projection and learned positions."""
+
     def __init__(self, d_in, d, T, layers=1, heads=4, drop=0.1):
         super().__init__()
         self.inp = nn.Sequential(nn.Linear(d_in, d), nn.LayerNorm(d), nn.GELU(), nn.Dropout(drop))
@@ -566,7 +604,7 @@ class TemporalEncoder(nn.Module):
 
 
 class CrossModalTranslator(nn.Module):
-    """A2V / V2A: predicts the (normalised) features of the other modality."""
+    """Transformer that predicts the normalised features of the other modality."""
 
     def __init__(self, d_in, d_out, T, hidden=256, layers=2, heads=4):
         super().__init__()
@@ -577,7 +615,19 @@ class CrossModalTranslator(nn.Module):
         return self.out(self.enc(x))
 
 
-class AVFFv3(nn.Module):
+class AudioVisualDetector(nn.Module):
+    """Two-stage audio-visual deepfake detection model.
+
+    The model consists of one temporal encoder per modality, two cross-modal
+    translators (A2V and V2A), contrastive projection heads, a cross-attention
+    fusion layer, a real/fake classifier, and two auxiliary heads that predict
+    video and audio manipulation.
+
+    `dv_raw` and `da_raw` are the input feature dimensions, `T` is the window
+    length in frames, and `d_v`, `d_a` and `d_clip` are the video, audio and
+    contrastive embedding dimensions.
+    """
+
     def __init__(self, dv_raw, da_raw, T, d_v=256, d_a=128, d_clip=128):
         super().__init__()
         self.T = T
@@ -604,10 +654,12 @@ class AVFFv3(nn.Module):
         self.audio_head = nn.Sequential(nn.Dropout(0.3), nn.Linear(d_a, 1))
 
     def set_norm(self, vm, vs, am, as_):
+        """Store the normalisation statistics of both modalities."""
         self.v_mean.copy_(vm); self.v_std.copy_(vs)
         self.a_mean.copy_(am); self.a_std.copy_(as_)
 
     def normalise(self, v, a, noise=0.0):
+        """Standardise the features and optionally add Gaussian noise."""
         v = (v.float() - self.v_mean) / self.v_std
         a = (a.float() - self.a_mean) / self.a_std
         if noise > 0:
@@ -616,11 +668,18 @@ class AVFFv3(nn.Module):
         return v, a
 
     def encode(self, vn, an):
+        """Encode both modalities; video tokens include temporal differences."""
         dv = torch.cat([torch.zeros_like(vn[:, :1]), vn[:, 1:] - vn[:, :-1]], dim=1)
         return self.video_encoder(torch.cat([vn, dv], -1)), self.audio_encoder(an)
 
-    # ---------------- Stage 1: self-supervised, REAL videos only -------------
+    # ---------------- Stage 1: self-supervised pre-training ------------------
     def forward_stage1(self, v, a, noise=0.0):
+        """Compute the self-supervised loss on a batch of real videos.
+
+        The loss is the sum of the masked A2V and V2A reconstruction errors and
+        the symmetric contrastive (InfoNCE) loss weighted by 0.5. Returns the
+        loss and a dictionary of its components.
+        """
         vn, an = self.normalise(v, a, noise)
         vt, at = self.encode(vn, an)
         B, T, _ = vt.shape
@@ -628,8 +687,8 @@ class AVFFv3(nn.Module):
         r = torch.rand(B, T, device=vt.device).argsort(1)
         M_v = (r < T // 2).float()
         M_a = 1.0 - M_v
-        pred_v = self.a2v(at * M_a.unsqueeze(-1))       # audio visible -> predict video
-        pred_a = self.v2a(vt * M_v.unsqueeze(-1))       # video visible -> predict audio
+        pred_v = self.a2v(at * M_a.unsqueeze(-1))       # predict video from visible audio
+        pred_a = self.v2a(vt * M_v.unsqueeze(-1))       # predict audio from visible video
         mv, ma = (1 - M_v).unsqueeze(-1), (1 - M_a).unsqueeze(-1)
         loss_v = ((pred_v - vn) ** 2 * mv).sum() / (mv.sum() * vn.shape[-1])
         loss_a = ((pred_a - an) ** 2 * ma).sum() / (ma.sum() * an.shape[-1])
@@ -643,6 +702,11 @@ class AVFFv3(nn.Module):
 
     # ---------------- Stage 2: classification --------------------------------
     def forward_stage2(self, v, a, noise=0.0):
+        """Classify a batch from cross-modal inconsistency and fused features.
+
+        Returns the real/fake logits (B, 2) and the video-manipulation and
+        audio-manipulation logits (B,).
+        """
         vn, an = self.normalise(v, a, noise)
         vt, at = self.encode(vn, an)
         pred_v, pred_a = self.a2v(at), self.v2a(vt)
@@ -668,12 +732,19 @@ class AVFFv3(nn.Module):
 # =============================================================================
 
 def take_windows(X, idx, T, starts):
-    """X: (N,F,D) -> (B,T,D) windows starting at `starts` for rows `idx`."""
+    """Select windows of length T from X (N, F, D); returns (B, T, D).
+
+    `idx` gives the rows and `starts` the first frame of each window.
+    """
     t = starts.view(-1, 1) + torch.arange(T).view(1, -1)
     return X[idx.view(-1, 1), t]
 
 
 def sampler_weights(labels4, shares):
+    """Return sampling weights that give each category its specified share.
+
+    Shares of categories without samples are redistributed proportionally.
+    """
     labels4 = np.asarray(labels4)
     counts = np.bincount(labels4, minlength=4).astype(float)
     sh = np.array([shares[c] if counts[c] > 0 else 0.0 for c in range(4)])
@@ -682,13 +753,14 @@ def sampler_weights(labels4, shares):
 
 
 def lr_lambda(total, warm):
+    """Return a schedule with linear warm-up followed by cosine decay."""
     return lambda s: (s + 1) / warm if s < warm else \
         0.5 * (1 + math.cos(math.pi * min(1.0, (s - warm) / max(1, total - warm))))
 
 
 @torch.no_grad()
 def predict(model, V, A, idx, T, bs=256):
-    """P(fake) averaged over ALL temporal windows of length T (dense sliding, as in AVFF)."""
+    """Return P(fake) per video, averaged over all temporal windows of length T."""
     model.eval()
     Fn = V.shape[1]
     starts_list = list(range(0, Fn - T + 1))
@@ -704,6 +776,7 @@ def predict(model, V, A, idx, T, bs=256):
 
 
 def _mean_std(X, idx, chunk=1024):
+    """Compute per-dimension mean and standard deviation in chunks to limit memory use."""
     s = torch.zeros(X.shape[-1], dtype=torch.float64)
     s2 = torch.zeros_like(s)
     n = 0
@@ -716,13 +789,14 @@ def _mean_std(X, idx, chunk=1024):
 
 
 def fit_norm(model, V, A, idx):
-    """Per-dimension normalisation fitted on the TRAIN split only (chunked: low RAM)."""
+    """Fit the feature normalisation on the samples `idx` (training split)."""
     vm, vs = _mean_std(V, idx)
     am, as_ = _mean_std(A, idx)
     model.set_norm(vm, vs, am, as_)
 
 
 def train_stage1(model, V, A, real_idx, args, log):
+    """Pre-train the model on the real training videos given by `real_idx`."""
     T, Fn = args.T, V.shape[1]
     real_idx = torch.as_tensor(real_idx)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr_s1, weight_decay=0.05)
@@ -750,6 +824,12 @@ def train_stage1(model, V, A, real_idx, args, log):
 
 
 def train_stage2(model, V, A, y4, tr_idx, va_idx, args, ckpt_path, log):
+    """Train the classifier and return the model with the best validation score.
+
+    The validation score combines threshold feasibility, macro F1 and AUC. An
+    exponential moving average of the weights is evaluated and saved, and
+    training stops after `args.patience` epochs without improvement.
+    """
     T, Fn = args.T, V.shape[1]
     y4 = torch.as_tensor(y4)
     ybin = (y4 > 0).long()
@@ -763,8 +843,8 @@ def train_stage2(model, V, A, y4, tr_idx, va_idx, args, ckpt_path, log):
     sch = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda(total, max(1, total // 20)))
     ce = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
     import copy
-    ema = copy.deepcopy(model)                   # exponential moving average of weights:
-    for p_ in ema.parameters():                  # much less noisy than the raw weights
+    ema = copy.deepcopy(model)                   # exponential moving average of the weights
+    for p_ in ema.parameters():
         p_.requires_grad_(False)
     bce = nn.BCEWithLogitsLoss()
     best, bad = -1.0, 0
@@ -791,7 +871,7 @@ def train_stage2(model, V, A, y4, tr_idx, va_idx, args, ckpt_path, log):
         thr, info = E.select_threshold(yva, pva, args.target, args.thr_objective, args.thr_view)
         from sklearn.metrics import roc_auc_score
         auc = roc_auc_score(yva, pva)
-        # model selection on VALIDATION (AUC is threshold-free and less noisy with 80 reals)
+        # model selection score, computed on the validation split
         score = (1.0 if info["feasible"] else 0.0) + 0.5 * info["macro_f1"] + 0.5 * auc
         flag = "OK " if info["feasible"] else "-- "
         log(f"    Stage2 ep {ep+1:02d}/{args.epochs_s2} | loss={tl/steps:.4f} | val AUC={auc:.4f} | "
@@ -814,14 +894,19 @@ def train_stage2(model, V, A, y4, tr_idx, va_idx, args, ckpt_path, log):
 # =============================================================================
 
 def main():
-    ap = argparse.ArgumentParser(description="AVFF-style multimodal deepfake detection v3 (CPU)")
+    """Run feature extraction and/or training and evaluation.
+
+    The results, test predictions, test split, training log and model
+    checkpoints are written to `--out_dir`.
+    """
+    ap = argparse.ArgumentParser(description="Audio-visual deepfake detection on FakeAVCeleb v1.2")
     ap.add_argument("--mode", default="all", choices=["extract", "train", "all"])
     ap.add_argument("--dataset_path", default=DEFAULT_DATASET_PATH)
     ap.add_argument("--weights_path", default=DEFAULT_WEIGHTS_PATH,
                     help="ImageNet ResNet-18 weights (resnet18-f37072fd.pth)")
     ap.add_argument("--cache_dir", default=os.path.join(HERE, "features_v3"))
     ap.add_argument("--out_dir", default=os.path.join(HERE, "results_v3"))
-    ap.add_argument("--max_samples", type=int, default=0, help="0 = use ALL videos")
+    ap.add_argument("--max_samples", type=int, default=0, help="random subset size for debugging (0 = all videos)")
     # extraction
     ap.add_argument("--n_frames", type=int, default=16)
     ap.add_argument("--img_size", type=int, default=224)
@@ -829,8 +914,8 @@ def main():
     ap.add_argument("--workers", type=int, default=3, help="decode threads")
     ap.add_argument("--threads", type=int, default=max(1, (os.cpu_count() or 4)))
     ap.add_argument("--backbone_ckpt", default="",
-                    help="fine-tuned ResNet-18 from finetune_backbone.py (Fix 2); needed for "
-                         "both extract and train when the cache was built with it")
+                    help="fine-tuned ResNet-18 from finetune_backbone.py; required for both "
+                         "extraction and training when the cache was built with it")
     ap.add_argument("--audio_from", default="",
                     help="existing cache dir to copy audio features from (skips audio decoding)")
     # training
@@ -840,7 +925,7 @@ def main():
     ap.add_argument("--n_folds", type=int, default=5)
     ap.add_argument("--test_frac", type=float, default=0.2)
     ap.add_argument("--epochs_s1", type=int, default=30)
-    ap.add_argument("--s1_views", type=int, default=4, help="windows per real video per S1 epoch")
+    ap.add_argument("--s1_views", type=int, default=4, help="windows per real video per Stage-1 epoch")
     ap.add_argument("--epochs_s2", type=int, default=40)
     ap.add_argument("--epoch_frac", type=float, default=0.5,
                     help="fraction of the train set drawn per Stage-2 epoch")
@@ -857,7 +942,7 @@ def main():
     ap.add_argument("--target", type=float, default=0.80)
     ap.add_argument("--thr_objective", default="macro_f1", choices=["macro_f1", "min_metric"])
     ap.add_argument("--thr_view", default="natural", choices=["natural", "class_balanced"],
-                    help="distribution the threshold is optimised for (natural = real test ratio)")
+                    help="distribution the threshold is optimised for (natural = original class ratio)")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
@@ -868,22 +953,23 @@ def main():
     log_f = open(os.path.join(args.out_dir, "train_log.txt"), "a", encoding="utf-8")
 
     def log(msg=""):
+        """Print a message and append it to the training log."""
         print(msg)
         log_f.write(msg + "\n")
         log_f.flush()
 
     log("=" * 78)
-    log(f"AVFF v3 | {time.strftime('%Y-%m-%d %H:%M:%S')} | CPU threads={args.threads}")
+    log(f"Audio-visual deepfake detector | {time.strftime('%Y-%m-%d %H:%M:%S')} | CPU threads={args.threads}")
     log(f"Dataset: {args.dataset_path}")
     log("Args: " + json.dumps(vars(args)))
 
     samples = discover_dataset(args.dataset_path)
     if not samples:
         sys.exit(f"[Error] No videos found under {args.dataset_path}")
-    if args.max_samples and args.max_samples < len(samples):   # debugging only
+    if args.max_samples and args.max_samples < len(samples):
         rng = np.random.default_rng(args.seed)
         samples = [samples[i] for i in sorted(rng.choice(len(samples), args.max_samples, False))]
-        log(f"[Debug] random subset of {len(samples)} videos (NOT for reported results)")
+        log(f"[Debug] random subset of {len(samples)} videos (not for reported results)")
     cnt = np.bincount([s["label"] for s in samples], minlength=4)
     log(f"Videos: {len(samples)} | RVRA={cnt[0]} RVFA={cnt[1]} FVRA={cnt[2]} FVFA={cnt[3]} | "
         f"real:fake = 1:{(len(samples)-cnt[0])/max(cnt[0],1):.1f} | "
@@ -914,8 +1000,8 @@ def main():
     if not run_folds or min(run_folds) < 0 or max(run_folds) >= len(folds):
         sys.exit(f"[Error] --folds {args.folds}: folds are numbered 1..{len(folds)}")
 
-    # Fix 2 leakage guard: a cache built with a fine-tuned backbone may only be used
-    # for folds whose validation and test identities that backbone never saw.
+    # A cache built with a fine-tuned backbone may only be used for folds whose
+    # validation and test identities were not used to train that backbone.
     cache_cfg = json.load(open(os.path.join(args.cache_dir, "extract_config.json")))
     cache_bb = cache_cfg.get("backbone", "imagenet")
     if cache_bb != "imagenet":
@@ -940,29 +1026,29 @@ def main():
         log(f"FOLD {k+1}/{args.n_folds} | train={len(tr)} ({(ybin[tr]==0).sum()} real) | "
             f"val={len(va)} ({(ybin[va]==0).sum()} real)")
         torch.manual_seed(args.seed + k)
-        model = AVFFv3(V.shape[-1], A.shape[-1], args.T)
-        fit_norm(model, V, A, tr)                       # statistics from TRAIN only
-        real_tr = tr[y4[tr] == 0]                       # RVRA of this fold's TRAIN split
+        model = AudioVisualDetector(V.shape[-1], A.shape[-1], args.T)
+        fit_norm(model, V, A, tr)                       # training split only
+        real_tr = tr[y4[tr] == 0]                       # real training videos
         log(f"  Stage 1 (self-supervised, {len(real_tr)} real train videos only)")
         train_stage1(model, V, A, real_tr, args, log)
         log("  Stage 2 (supervised)")
-        ckpt = os.path.join(args.out_dir, f"avff_v3_fold{k+1}.pth")
+        ckpt = os.path.join(args.out_dir, f"detector_fold{k+1}.pth")
         model = train_stage2(model, V, A, y4, tr, va, args, ckpt, log)
 
         pva = predict(model, V, A, va, args.T)
         oof[va] = pva
         thr_k, info_k = E.select_threshold(ybin[va], pva, args.target, args.thr_objective,
                                            args.thr_view)
-        pte = predict(model, V, A, test_idx, args.T)    # threshold already frozen
+        pte = predict(model, V, A, test_idx, args.T)
         test_probs.append(pte)
         rep_k = E.full_report(ybin[test_idx], pte, thr_k)
         log(E.format_report(rep_k, f"  Fold {k+1} TEST (threshold {thr_k:.4f} fixed from its "
                                    f"validation fold, val-feasible={info_k['feasible']})"))
         fold_rows.append({"fold": k + 1, "val_threshold_info": info_k, "test": rep_k})
 
-    # ---------------- Final: ensemble of the fold models -----------------------
+    # ---------------- final evaluation: ensemble of the fold models ------------
     log("=" * 78)
-    oof_idx = dev_idx[~np.isnan(oof[dev_idx])]          # only folds that were run
+    oof_idx = dev_idx[~np.isnan(oof[dev_idx])]          # completed folds only
     dev_y, dev_p = ybin[oof_idx], oof[oof_idx]
     thr, info = E.select_threshold(dev_y, dev_p, args.target, args.thr_objective, args.thr_view)
     log(f"Threshold selected on out-of-fold VALIDATION predictions ({len(oof_idx)} videos): "
@@ -971,19 +1057,19 @@ def main():
         f"R={info['macro_recall']:.4f} F1={info['macro_f1']:.4f}")
     if not info["feasible"]:
         log("  [Warning] No threshold reaches the target on validation; reporting the "
-            "threshold with the best worst-case metric. Do NOT re-tune on test.")
+            "threshold with the best worst-case metric.")
     log(E.format_report(E.full_report(dev_y, dev_p, thr), "OOF VALIDATION (dev set)"))
 
-    # Ensemble: each fold's probability is converted to a margin relative to the
-    # threshold chosen on THAT fold's validation split: z_k = logit(p_k) - logit(thr_k).
-    # Averaging margins keeps every fold's validated operating point (averaging raw
-    # probabilities and re-using one OOF threshold shifts the operating point).
+    # Each fold's probability is converted to a margin relative to the threshold
+    # selected on its validation split, z_k = logit(p_k) - logit(thr_k), so that
+    # the operating point of every fold is taken into account in the average.
     def _logit(x):
+        """Return the logit of x, clipped to avoid infinite values."""
         x = np.clip(np.asarray(x, dtype=float), 1e-6, 1 - 1e-6)
         return np.log(x / (1 - x))
     z = np.mean([_logit(p) - _logit(r["val_threshold_info"]["threshold"])
                  for p, r in zip(test_probs, fold_rows)], axis=0)
-    p_test = 1.0 / (1.0 + np.exp(-z))                 # 0.5 == every fold's own threshold
+    p_test = 1.0 / (1.0 + np.exp(-z))                 # 0.5 corresponds to a zero margin
     thr = 0.5
     rep = E.full_report(ybin[test_idx], p_test, thr)
     name = (f"{len(fold_rows)}-fold margin ensemble" if len(fold_rows) > 1 else
@@ -998,7 +1084,7 @@ def main():
     for j, kk in enumerate(keys + ["auc"]):
         log(f"  {kk:>16}: {arr[:, j].mean():.4f} +- {arr[:, j].std():.4f}")
 
-    # per-category recall on test (which manipulation types are missed?)
+    # classification accuracy per category
     pred = (p_test >= thr).astype(int)
     for c, name in enumerate(E.CATEGORY_TO_LABEL):
         m = y4[test_idx] == c
@@ -1015,7 +1101,7 @@ def main():
     json.dump({"threshold": thr, "threshold_selection": info, "test_ensemble": rep,
                "folds": fold_rows, "args": vars(args)},
               open(os.path.join(args.out_dir, "results.json"), "w"), indent=2)
-    log(f"Saved: {args.out_dir}/results.json, test_predictions.csv, avff_v3_fold*.pth")
+    log(f"Saved: {args.out_dir}/results.json, test_predictions.csv, detector_fold*.pth")
     log_f.close()
 
 
